@@ -85,7 +85,7 @@ class TestRequestAddressCannotBeMoved < Minitest::Test
       items = [{ 'title' => title, 'slug' => slug,
                  'publishedAt' => Time.now.iso8601 }]
 
-      assert_empty newest_schedule_posts(items), slug.inspect
+      assert_empty schedule_posts(items), slug.inspect
     end
   end
 end

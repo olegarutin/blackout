@@ -67,7 +67,7 @@ module Pure
      published_at unescape_xml news_url
      telegram_posts telegram_text oblast_stem oblasts_named
      age_phrase page_revised_at title_date parse_outage_text
-     as_operator_schedule newest_schedule_posts html_to_text].each do |name|
+     as_operator_schedule schedule_posts fold_revisions html_to_text].each do |name|
     body = SOURCE[/^def #{Regexp.escape(name)}(?![\w?!]).*?\n^end$/m]
     raise "не знайдено метод #{name}" unless body
 
@@ -1408,25 +1408,68 @@ class TestOperatorSource < Minitest::Test
     assert_equal 2026, d.year
   end
 
-  def test_only_today_and_tomorrow_are_taken_and_the_newest_wins
+  def test_every_post_of_the_day_is_kept_oldest_first
     today = "#{Date.today.strftime('%-d')} #{Pure::MONTHS[Date.today.month - 1]}"
     items = [
-      { 'title' => "Графік погодинних відключень на #{today}", 'slug' => 'old',
-        'publishedAt' => (Time.now - 7200).iso8601 },
       { 'title' => "Оновлено графік погодинних відключень на #{today}", 'slug' => 'new',
         'publishedAt' => Time.now.iso8601 },
+      { 'title' => "Графік погодинних відключень на #{today}", 'slug' => 'old',
+        'publishedAt' => (Time.now - 7200).iso8601 },
       { 'title' => 'Новина про ремонт', 'slug' => 'noise',
         'publishedAt' => Time.now.iso8601 }
     ]
-    picked = Pure.newest_schedule_posts(items)
+    picked = Pure.schedule_posts(items)
 
     assert_equal 1, picked.size
-    assert_equal 'new', picked[Date.today].first
+    assert_equal %w[old new], picked[Date.today].map(&:first)
   end
 
   def test_rubbish_gives_nothing
-    assert_empty Pure.newest_schedule_posts('not a list')
-    assert_empty Pure.newest_schedule_posts([{ 'title' => 'x', 'slug' => '../etc' }])
+    assert_empty Pure.schedule_posts('not a list')
+    assert_empty Pure.schedule_posts([{ 'title' => 'x', 'slug' => '../etc' }])
+  end
+
+  # 2 December, Cherkasy: the evening post, then at 21:23 an update that
+  # names only four queues and only from 21:00
+  def december_second
+    day = Date.new(2026, 12, 2)
+    morning = Pure.parse_outage_text(<<~TEXT)
+      1.1 08:00 - 10:00, 14:00 - 17:00, 20:00 - 22:00
+      2.1 08:00 - 11:00, 14:00 - 17:00, 21:00 - 24:00
+      3.1 10:00 - 13:00, 17:00 - 20:00
+    TEXT
+    update = Pure.parse_outage_text(<<~TEXT)
+      2.1 21:00 - 24:00
+      3.1 22:00 - 24:00
+    TEXT
+    [day, [[Time.new(2026, 12, 1, 20, 27), morning], [Time.new(2026, 12, 2, 21, 23), update]]]
+  end
+
+  def test_a_partial_update_does_not_erase_the_other_queues
+    day, revisions = december_second
+    folded = Pure.fold_revisions(day, revisions.reverse)
+
+    assert_equal %w[1.1 2.1 3.1], folded.keys.sort
+  end
+
+  def test_a_partial_update_rewrites_only_what_is_left_of_the_day
+    day, revisions = december_second
+    folded = Pure.fold_revisions(day, revisions)
+
+    # Up to 21:00 the day stands as posted; past it 1.1 has nothing left
+    assert_equal (17..20).to_a + (29..34).to_a + [41, 42], folded['1.1']
+    assert_equal (21..26).to_a + (35..40).to_a + (45..48).to_a, folded['3.1']
+    assert_equal (17..22).to_a + (29..34).to_a + (43..48).to_a, folded['2.1']
+  end
+
+  def test_a_revision_before_the_day_replaces_it_whole
+    day = Date.new(2026, 12, 2)
+    first = Pure.parse_outage_text("1.1 08:00 - 10:00\n2.1 12:00 - 14:00")
+    second = Pure.parse_outage_text('1.1 09:00 - 11:00')
+    folded = Pure.fold_revisions(day, [[Time.new(2026, 12, 1, 20), first],
+                                       [Time.new(2026, 12, 1, 23), second]])
+
+    assert_equal({ '1.1' => (19..22).to_a }, folded)
   end
 
   def test_the_document_matches_what_the_rest_of_the_code_expects

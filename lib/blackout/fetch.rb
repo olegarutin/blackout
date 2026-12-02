@@ -206,7 +206,7 @@ def fetch_operator(region)
   return read_schedule(path) if File.exist?(path) && (Time.now - File.mtime(path)) < TTL_DATA
 
   list = JSON.parse(http_get("#{base}/main?lang=uk&limit=200").first)
-  days, published = operator_days(base, newest_schedule_posts(list['data']))
+  days, published = operator_days(base, schedule_posts(list['data']))
 
   doc = as_operator_schedule(days, published)
   return nil unless doc && valid_schedule?(doc)
@@ -217,27 +217,52 @@ rescue StandardError
   read_schedule(path)
 end
 
-# Each day's post fetched and parsed, with the latest publication time.
+# Each day's posts fetched and parsed, folded into one schedule, with
+# the latest publication time.
 def operator_days(base, posts)
   days = {}
   published = nil
-  posts.each do |date, (slug, at)|
-    body = JSON.parse(http_get("#{base}/#{slug}?lang=uk").first)
-    queues = parse_outage_text(html_to_text(body.dig('data', 'content')))
-    next if queues.empty?
+  posts.each do |date, list|
+    revisions = list.map do |slug, at|
+      body = JSON.parse(http_get("#{base}/#{slug}?lang=uk").first)
+      [at, parse_outage_text(html_to_text(body.dig('data', 'content')))]
+    end
+    revisions.reject! { |_, queues| queues.empty? }
+    next if revisions.empty?
 
-    days[date] = queues
+    days[date] = fold_revisions(date, revisions)
+    at = revisions.last.first
     published = at if published.nil? || at > published
   end
   [days, published]
 end
 
-# The newest post per day whose title announces a schedule.
-def newest_schedule_posts(items)
+# A revision posted during the day lists only what is left of it: on
+# 2 December the 21:23 update named four queues, all from 21:00 on, and
+# taken whole it erased the other eight and the morning. So each revision
+# rewrites the day from the half hour it was posted in; what came before
+# stays as the earlier post had it. A queue the revision leaves out has
+# nothing left — the post speaks for all consumers.
+def fold_revisions(date, revisions)
+  day_start = date.to_time
+  folded = revisions.sort_by(&:first).reduce({}) do |acc, (at, queues)|
+    elapsed = ((at - day_start) / 60).floor / SLOT_MINUTES
+    cut = elapsed.clamp(0, 48)
+    (acc.keys | queues.keys).to_h do |queue|
+      kept = (acc[queue] || []).select { |s| s <= cut }
+      fresh = (queues[queue] || []).select { |s| s > cut }
+      [queue, (kept + fresh).uniq.sort]
+    end
+  end
+  folded.reject { |_, slots| slots.empty? }
+end
+
+# Every post per day whose title announces a schedule, oldest first.
+def schedule_posts(items)
   return {} unless items.is_a?(Array)
 
   today = Date.today
-  items.first(500).each_with_object({}) do |item, acc|
+  found = items.first(500).each_with_object({}) do |item, acc|
     next unless item.is_a?(Hash)
 
     slug = item['slug'].to_s
@@ -252,8 +277,11 @@ def newest_schedule_posts(items)
     rescue StandardError
       nil
     end
-    acc[date] = [slug, at] if at && (acc[date].nil? || at > acc[date][1])
+    (acc[date] ||= []) << [slug, at] if at
   end
+  # A day is a handful of posts; a feed that claims dozens is not one
+  # worth a request each.
+  found.transform_values { |list| list.sort_by(&:last).last(8) }
 end
 
 def html_to_text(html)
